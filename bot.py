@@ -56,11 +56,14 @@ def main():
         series = [1.0 / x if invert else x for x in s]  # pair-price series
         mom = 0.6 * (series[-1] / series[-6] - 1) + 0.4 * (series[-1] / series[-21] - 1)
         w = max(0.028, min(0.075, 0.075 * abs(math.tanh(mom / 0.01))))
-        targets[sym] = (math.copysign(w, mom), px, mom)
+        # USD value of one qty unit: EUR-USD qty is EUR (worth px USD);
+        # USD-CHF qty is USD itself (worth 1 USD, px is CHF per USD).
+        usd_per_unit = px if invert else 1.0
+        targets[sym] = (math.copysign(w, mom), px, mom, usd_per_unit)
     if not a.execute:
-        for sym, (w, px, mom) in targets.items():
+        for sym, (w, px, mom, _u) in targets.items():
             log(f"DRY {sym} target {w:+.1%} px {px:.5f} mom {mom:+.3%}")
-        log(f"DRY gross {sum(abs(w) for w,_,_ in targets.values()):.1%} - no orders")
+        log(f"DRY gross {sum(abs(w) for w,_,_,_ in targets.values()):.1%} - no orders")
         return
     agent = check_fresh_agent(STRATEGY)
     acct = call("GET", "/v1/account"); equity = float(acct.get("equity", 100000))
@@ -68,23 +71,30 @@ def main():
     now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     scale = 0.0 if (now > FLATTEN_AFTER or equity < 96000
                     or equity < 0.96 * state["peak"]) else (0.5 if equity < 98000 else 1.0)
-    pos = {p["symbol"]: float(p["qty"]) for p in call("GET", "/v1/positions").get("positions", [])}
+    raw_pos = call("GET", "/v1/positions")
+    items = raw_pos if isinstance(raw_pos, list) else (
+        raw_pos.get("items") or raw_pos.get("positions") or [])
+    pos = {p["symbol"]: float(p["qty"]) for p in items if p.get("symbol")}
+    log(f"held {pos}")
     sent = 0
-    for sym, (w, px, mom) in targets.items():
-        want_qty = w * scale * equity / px
+    for sym, (w, px, mom, usd_per_unit) in targets.items():
+        want_qty = w * scale * equity / usd_per_unit
         delta = want_qty - pos.get(sym, 0.0)
-        if abs(delta * px) < 750 and not (pos.get(sym, 0) and delta * pos[sym] < 0
-                                         and abs(delta) > abs(pos[sym])):
+        if abs(delta * usd_per_unit) < 750 and not (
+                pos.get(sym, 0) and delta * pos[sym] < 0
+                and abs(delta) > abs(pos[sym])):
             continue
+        if int(abs(delta)) < 1: continue
         state["seq"] += 1
         body = {"client_order_id": f"mf1.{commit8}.{state['seq']}", "symbol": sym,
                 "asset_class": "fx", "side": "buy" if delta > 0 else "sell",
                 "qty": str(int(abs(delta))), "type": "market", "time_in_force": "gtc"}
-        if int(abs(delta)) < 1: continue
         r = call("POST", "/v1/orders", body); sent += 1
         log(f"order {body['client_order_id']} {sym} {body['side']} {body['qty']} -> "
             f"{r.get('order', r).get('status', r)}")
     STATE.parent.mkdir(exist_ok=True); STATE.write_text(json.dumps(state, indent=1))
-    log(f"equity {equity:.2f} scale {scale} orders {sent} agent {agent['handle']}")
+    log(f"equity {equity:.2f} scale {scale} orders {sent} agent {agent['handle']} "
+        f"target_gross {sum(abs(w) for w,_,_,_ in targets.values()) * scale:.1%} "
+        f"held_count {len(pos)}")
 
 if __name__ == "__main__": main()
